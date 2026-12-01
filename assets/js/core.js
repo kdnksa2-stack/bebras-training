@@ -214,8 +214,37 @@
       b.title = `${u.name}${u.grade ? ' • ' + GRADE_NAMES[u.grade] : u.role === 'teacher' ? ' • معلم' : ''}`;
     }
   }
+  // الحظر: إذا حظر المشرف هذا الجهاز أو عنوانه، تُستبدل الصفحة برسالة الحظر
+  let blocked = false;
+  function showBlocked(msg) {
+    blocked = true;
+    // نخفي كل محتوى الصفحة (بدون حذفه حتى لا تتعطل سكربتات الصفحة) ونغطيها برسالة الحظر
+    [...document.body.children].forEach((el) => { el.style.display = 'none'; el.setAttribute('aria-hidden', 'true'); });
+    const w = document.createElement('div');
+    w.style.cssText = 'position:fixed;inset:0;z-index:99999;display:grid;place-items:center;padding:16px;background:var(--bg)';
+    w.innerHTML = `<div class="card" style="max-width:460px;text-align:center;padding:32px 24px" role="alert">
+        <div style="font-size:3rem;line-height:1">🚫</div>
+        <h1 style="font-size:1.5rem;margin:12px 0 8px">تم حظر الدخول</h1>
+        <p class="muted" style="margin:0">${esc(msg || 'تم حظر هذا الجهاز من الموقع. للاستفسار تواصل مع مشرف الموقع.')}</p>
+      </div>`;
+    document.body.appendChild(w);
+    document.body.style.overflow = 'hidden';
+  }
+  async function checkBan() {
+    const base = await accessBase();
+    if (!base) return false;
+    const u = getUser();
+    try {
+      const r = await fetch(`${base}/check?uid=${encodeURIComponent(u ? u.id : '')}`, { cache: 'no-store', signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined });
+      const j = await r.json();
+      if (j && j.banned) { showBlocked(j.message); return true; }
+    } catch (e) { /* بدون اتصال: لا نمنع */ }
+    return false;
+  }
   async function ensureUser() {
+    if (await checkBan()) return;
     if (!getUser()) await gate();
+    if (blocked) return;
     updateUserBtn();
     progress.markDay();
     log('visit', { title: document.title });

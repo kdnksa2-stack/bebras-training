@@ -126,6 +126,7 @@ export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
     if (path === '/log') return handleLog(request, env);
+    if (path === '/check') return handleCheck(request, env);
     if (path === '/board') return handleBoard(request, env);
     if (path.startsWith('/admin')) return handleAdmin(request, env, path);
     if (path.startsWith('/access/')) return handleAccess(request, env, path);
@@ -146,6 +147,7 @@ export default {
     if (raw.length > CONFIG.limits.maxTotalChars * 2) return reply({ error: 'too_large', message: 'المحادثة طويلة جدًا. ابدأ محادثة جديدة.' }, 413, cors);
     let body;
     try { body = JSON.parse(raw); } catch (e) { return reply({ error: 'bad_json', message: 'طلب غير صالح.' }, 400, cors); }
+    if (await isBanned(env, ip, body && body.uid)) return reply(BANNED, 403, cors);
 
     // الحد لكل طالب (وليس لكل IP)، لأن طلاب المدرسة الواحدة غالبًا يخرجون من نفس عنوان الإنترنت.
     // ومعه حد أعلى لكل IP (RATE_LIMITER_IP) حتى لا يُستغل بمعرّفات وهمية.
@@ -193,6 +195,34 @@ function corsFor(origin, list, methods) {
     : { Vary: 'Origin' } };
 }
 
+/* ======================= الحظر (عنوان IP + الجهاز) =======================
+   جدول bans: value = 'ip:<عنوان>' أو 'uid:<معرّف الجهاز>'. القائمة تُحفظ في الذاكرة 20 ثانية لتخفيف الضغط على القاعدة. */
+const BANNED = { error: 'banned', message: 'تم حظر هذا الجهاز من الموقع. للاستفسار تواصل مع مشرف الموقع.' };
+let banCache = { t: 0, set: new Set() };
+async function bannedSet(env) {
+  if (!env.DB) return banCache.set;
+  if (Date.now() - banCache.t < 20000) return banCache.set;
+  try {
+    const r = await env.DB.prepare(`SELECT value FROM bans`).all();
+    banCache = { t: Date.now(), set: new Set((r.results || []).map((x) => x.value)) };
+  } catch (e) { banCache = { t: Date.now(), set: new Set() }; }
+  return banCache.set;
+}
+async function isBanned(env, ip, uid) {
+  const s = await bannedSet(env);
+  if (!s.size) return false;
+  return (!!ip && s.has('ip:' + ip)) || (typeof uid === 'string' && !!uid && s.has('uid:' + uid));
+}
+// GET /check?uid=…  من الموقع: هل هذا الجهاز أو عنوانه محظور؟
+async function handleCheck(request, env) {
+  const c = corsFor(request.headers.get('Origin') || '', env.ALLOWED_ORIGINS, 'GET, OPTIONS');
+  if (request.method === 'OPTIONS') return new Response(null, { status: c.ok ? 204 : 403, headers: c.headers });
+  if (!c.ok) return reply({ error: 'origin_not_allowed' }, 403, c.headers);
+  const uid = new URL(request.url).searchParams.get('uid') || '';
+  const banned = await isBanned(env, request.headers.get('CF-Connecting-IP'), uid);
+  return reply(banned ? { banned: true, message: BANNED.message } : { banned: false }, 200, { ...c.headers, 'Cache-Control': 'no-store' });
+}
+
 async function handleLog(request, env) {
   const origin = request.headers.get('Origin') || '';
   const c = corsFor(origin, env.ALLOWED_ORIGINS, 'POST, OPTIONS');
@@ -217,11 +247,12 @@ async function handleLog(request, env) {
   if (!name || name.length < 2) return reply({ error: 'bad_name' }, 400, c.headers);
   const grade = u.role === 'student' && GRADES.includes(u.grade) ? u.grade : null;
   if (!LOG_TYPES.includes(b.type)) return reply({ error: 'bad_type' }, 400, c.headers);
+  if (await isBanned(env, ip, u.id)) return reply(BANNED, 403, c.headers);
 
   try {
     await env.DB.batch([
-      env.DB.prepare(`INSERT INTO users (id, role, name, grade, first_seen, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-        ON CONFLICT(id) DO UPDATE SET role = ?2, name = ?3, grade = ?4, last_seen = ?5`).bind(u.id, u.role, name, grade, now),
+      env.DB.prepare(`INSERT INTO users (id, role, name, grade, first_seen, last_seen, last_ip) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
+        ON CONFLICT(id) DO UPDATE SET role = ?2, name = ?3, grade = ?4, last_seen = ?5, last_ip = ?6`).bind(u.id, u.role, name, grade, now, clip(ip, 64)),
       env.DB.prepare(`INSERT INTO events (user_id, ts, type, page, ref, title, ok, score, total, seconds, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(u.id, now, b.type, clip(b.page, 120), clip(b.ref, 40), clip(b.title, 120),
           b.ok === true ? 1 : b.ok === false ? 0 : null, intOrNull(b.score), intOrNull(b.total), intOrNull(b.seconds),
@@ -288,6 +319,7 @@ async function handleBoard(request, env) {
   const url = new URL(request.url);
   const period = url.searchParams.get('period') === 'week' ? 'week' : 'all';
   const uid = url.searchParams.get('uid') || '';
+  if (await isBanned(env, request.headers.get('CF-Connecting-IP'), uid)) return reply(BANNED, 403, c.headers);
   try {
     const { rows, students } = await boardRows(env, period);
     // نفس النقاط = نفس المركز
@@ -392,7 +424,7 @@ async function handleAdmin(request, env, path) {
     return reply({ error: 'unauthorized', message: key.startsWith('ses_') ? 'انتهت صلاحية الدخول أو أُلغيت. ادخل من زر «لوحة المشرف» في الموقع مرة أخرى.' : 'كلمة المرور غير صحيحة.' }, 401, c.headers);
   }
   // صلاحيات المالك فقط (المشاهد يرى البيانات فقط)
-  const OWNER_ONLY = ['/admin/backup', '/admin/delete-user', '/admin/password', '/admin/devices', '/admin/devices/add', '/admin/devices/remove', '/admin/viewers', '/admin/viewers/add', '/admin/viewers/remove'];
+  const OWNER_ONLY = ['/admin/backup', '/admin/delete-user', '/admin/password', '/admin/devices', '/admin/devices/add', '/admin/devices/remove', '/admin/viewers', '/admin/viewers/add', '/admin/viewers/remove', '/admin/bans', '/admin/bans/add', '/admin/bans/remove'];
   if (OWNER_ONLY.includes(path) && who.role !== 'owner') {
     return reply({ error: 'forbidden', message: 'هذه الصفحة للمالك فقط.' }, 403, c.headers);
   }
@@ -456,8 +488,45 @@ async function handleAdmin(request, env, path) {
       const byGrade = await DB.prepare(`SELECT grade, COUNT(*) AS n FROM users WHERE role = 'student' GROUP BY grade`).all();
       return reply({ ...r, by_grade: byGrade.results }, 200, c.headers);
     }
+    /* ---------- الحظر (للمالك فقط) ---------- */
+    if (path === '/admin/bans') {
+      const r = await DB.prepare(`SELECT value, kind, user_id, name, reason, created FROM bans ORDER BY created DESC`).all();
+      return reply({ bans: r.results, my_ip: ip }, 200, c.headers);
+    }
+    if (path === '/admin/bans/add' && request.method === 'POST') {
+      // {user_id?, ip?, reason?, del?}: يحظر جهاز الشخص وآخر عنوان IP له (أو عنوانًا يُكتب يدويًا)، ويحذف بياناته إن طُلب
+      const b = await request.json().catch(() => ({}));
+      const uid = clip(b.user_id, 64);
+      const u = uid ? await DB.prepare(`SELECT id, name, last_ip FROM users WHERE id = ?`).bind(uid).first() : null;
+      if (uid && !u) return reply({ error: 'no_user', message: 'هذا الشخص غير موجود.' }, 404, c.headers);
+      let banIp = clip(String(b.ip || (u && u.last_ip) || '').trim(), 64);
+      if (banIp && !/^[0-9a-fA-F:.]{3,64}$/.test(banIp)) return reply({ error: 'bad_ip', message: 'عنوان IP غير صالح.' }, 400, c.headers);
+      const notes = [];
+      if (!uid && banIp && banIp === ip) return reply({ error: 'self_ip', message: 'هذا عنوانك أنت الآن، لا يمكن حظره.' }, 400, c.headers);
+      if (banIp && banIp === ip) { notes.push('لم يُحظر عنوان IP لأنه نفس عنوانك أنت (أنتما على نفس الشبكة). حُظر جهازه فقط.'); banIp = ''; }
+      if (!uid && !banIp) return reply({ error: 'nothing', message: 'اكتب عنوان IP أو اختر شخصًا.' }, 400, c.headers);
+      const now = Date.now(), reason = clip(String(b.reason || '').trim(), 200), name = u ? u.name : null;
+      const ops = [];
+      if (uid) ops.push(DB.prepare(`INSERT OR REPLACE INTO bans (value, kind, user_id, name, reason, created) VALUES (?, 'uid', ?, ?, ?, ?)`).bind('uid:' + uid, uid, name, reason, now));
+      if (banIp) ops.push(DB.prepare(`INSERT OR REPLACE INTO bans (value, kind, user_id, name, reason, created) VALUES (?, 'ip', ?, ?, ?, ?)`).bind('ip:' + banIp, uid, name, reason, now));
+      if (uid && b.del) {
+        ops.push(DB.prepare(`DELETE FROM events WHERE user_id = ?`).bind(uid), DB.prepare(`DELETE FROM users WHERE id = ?`).bind(uid),
+          DB.prepare(`DELETE FROM viewers WHERE user_id = ?`).bind(uid), DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(uid));
+      }
+      await DB.batch(ops);
+      banCache.t = 0;
+      if (uid && !banIp && !notes.length) notes.push('لا يوجد عنوان IP محفوظ لهذا الشخص بعد (يُحفظ من أول زيارة بعد تفعيل الحظر)، فحُظر جهازه فقط.');
+      return reply({ ok: true, ip: banIp || null, notes }, 200, c.headers);
+    }
+    if (path === '/admin/bans/remove' && request.method === 'POST') {
+      const b = await request.json().catch(() => ({}));
+      await DB.prepare(`DELETE FROM bans WHERE value = ?`).bind(clip(b.value, 80)).run();
+      banCache.t = 0;
+      return reply({ ok: true }, 200, c.headers);
+    }
+
     if (path === '/admin/users') {
-      const r = await DB.prepare(`SELECT u.id, u.role, u.name, u.grade, u.first_seen, u.last_seen,
+      const r = await DB.prepare(`SELECT u.id, u.role, u.name, u.grade, u.first_seen, u.last_seen, ${who.role === 'owner' ? 'u.last_ip,' : ''}
           SUM(e.type = 'visit') AS visits,
           SUM(e.type = 'practice') AS practice,
           SUM(e.type = 'practice' AND e.ok = 1) AS practice_ok,

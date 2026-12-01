@@ -166,7 +166,7 @@ td.num { font-variant-numeric: tabular-nums; }
   let VIEWERS = new Set();
   async function dashboard() {
     try { ME = await api('/admin/me'); } catch (e) { return; }
-    if (!isOwner() && TAB === 'access') TAB = 'people';
+    if (!isOwner() && (TAB === 'access' || TAB === 'bans')) TAB = 'people';
     const badge = isOwner() ? `<span class="pill t">👑 المالك${ME.via === 'device' ? ' • من جهاز مسجّل' : ''}</span>` : `<span class="pill">👁️ مشاهدة فقط: ${esc(ME.label || '')}</span>`;
     app.innerHTML = `<header><span class="ttl"><img class="logo" src="logo.svg" alt="" width="48" height="48"><h1>لوحة المشرف</h1></span>${badge}
         <span class="sp">${isOwner() ? '<button class="btn sec" id="bk">💾 نسخة احتياطية</button><button class="btn sec" id="bkx">📊 كل السجلات (Excel)</button>' : ''}<button class="btn sec" id="rf">🔄 تحديث</button><button class="btn sec" id="lo">خروج</button></span></header>
@@ -177,7 +177,7 @@ td.num { font-variant-numeric: tabular-nums; }
         <button data-t="exams">📝 نتائج الاختبارات</button>
         <button data-t="questions">📊 الأسئلة</button>
         <button data-t="activity">🕒 آخر النشاط</button>
-        ${isOwner() ? '<button data-t="access">🔐 الصلاحيات</button>' : ''}
+        ${isOwner() ? '<button data-t="access">🔐 الصلاحيات</button><button data-t="bans">🚫 المحظورون</button>' : ''}
       </div>
       <div id="view"></div>
       <aside class="drawer" id="drawer" hidden></aside>
@@ -203,7 +203,7 @@ td.num { font-variant-numeric: tabular-nums; }
     try {
       const [s, u, x, ev] = await Promise.all([api('/admin/stats'), api('/admin/users?limit=1000'), api('/admin/exams?limit=1000'), api('/admin/events?limit=300')]);
       USERS = u.users; EXAMS = x.exams; EVENTS = ev.events;
-      if (isOwner()) await loadViewers();
+      if (isOwner()) await Promise.all([loadViewers(), loadBans().catch(() => {})]);
       const g = Object.fromEntries((s.by_grade || []).map((r) => [r.grade, r.n]));
       const cards = [
         ['الطلاب', s.students], ['المعلمون', s.teachers], ['نشطون آخر 24 ساعة', s.active_today],
@@ -363,9 +363,51 @@ td.num { font-variant-numeric: tabular-nums; }
     });
   }
 
+  /* ---------- الحظر: IP + الجهاز ---------- */
+  let BANS = [], MYIP = '';
+  const bannedIds = () => new Set(BANS.filter((b) => b.user_id).map((b) => b.user_id));
+  async function loadBans() { const r = await api('/admin/bans'); BANS = r.bans || []; MYIP = r.my_ip || ''; }
+  async function banUser(u, del) {
+    const ipTxt = u.last_ip ? `\nعنوان IP: ${u.last_ip}` : '\n(لا يوجد عنوان IP محفوظ له بعد، سيُحظر جهازه فقط)';
+    const reason = prompt(`${del ? 'حظر وحذف' : 'حظر'} «${u.name}»؟${ipTxt}\n\nسيُمنع جهازه وعنوانه من الموقع فورًا${del ? '، وتُحذف كل بياناته نهائيًا' : ''}.\nتنبيه: إذا كان على شبكة المدرسة، فحظر العنوان يمنع كل من على نفس الشبكة.\n\nاكتب سبب الحظر (اختياري) ثم اضغط موافق:`, '');
+    if (reason === null) return false;
+    const r = await api('/admin/bans/add', { method: 'POST', body: JSON.stringify({ user_id: u.id, reason, del: !!del }) });
+    alert(`✅ تم ${del ? 'الحظر والحذف' : 'الحظر'}.${r.ip ? `\nعنوان IP المحظور: ${r.ip}` : ''}${(r.notes || []).length ? '\n\n' + r.notes.join('\n') : ''}`);
+    return true;
+  }
+  async function renderBans(v) {
+    v.innerHTML = '<div class="card">جارٍ التحميل…</div>';
+    try { await loadBans(); } catch (e) { v.innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+    if (TAB !== 'bans') return;
+    v.innerHTML = `<div class="card acc"><h3>🚫 حظر عنوان IP يدويًا</h3>
+        <p class="muted" style="margin:0 0 8px">لحظر شخص بعينه افتح صفحته من «الأشخاص» واضغط «🚫 حظر». عنوانك أنت الآن: <code dir="ltr">${esc(MYIP || '—')}</code> (لا يمكن حظره).</p>
+        <form class="btn-row" id="bf"><input id="bip" dir="ltr" placeholder="مثال: 203.0.113.7" required pattern="[0-9a-fA-F:.]{3,64}"><input id="brs" placeholder="السبب (اختياري)"><button class="btn danger" type="submit">🚫 حظر العنوان</button></form>
+        <p class="err" id="be"></p></div>
+      <div class="tbl-wrap"><table><thead><tr><th>المحظور</th><th>النوع</th><th>الشخص</th><th>السبب</th><th>التاريخ</th><th></th></tr></thead><tbody>${
+        BANS.length ? BANS.map((b) => `<tr><td dir="ltr" style="text-align:end"><code>${esc(b.kind === 'ip' ? b.value.slice(3) : b.value.slice(4, 14) + '…')}</code></td>
+          <td>${b.kind === 'ip' ? '<span class="pill">🌐 عنوان IP</span>' : '<span class="pill">📱 جهاز</span>'}</td>
+          <td>${b.name ? `<strong>${esc(b.name)}</strong>${USERS.some((u) => u.id === b.user_id) ? '' : ' <span class="muted">(حُذفت بياناته)</span>'}` : '<span class="muted">—</span>'}</td>
+          <td>${esc(b.reason || '—')}</td><td class="muted">${esc(when(b.created))}</td>
+          <td><button class="btn sec" data-unban="${esc(b.value)}">إلغاء الحظر</button></td></tr>`).join('')
+          : '<tr><td colspan="6" class="empty">لا يوجد أحد محظور.</td></tr>'}</tbody></table></div>
+      <p class="note">الحظر يمنع الجهاز أو العنوان من فتح الموقع ومن المساعد الذكي والترتيب، ولا تُسجَّل له أي زيارات. يبدأ خلال ثوانٍ.</p>`;
+    document.getElementById('bf').onsubmit = async (e) => {
+      e.preventDefault();
+      const ipv = document.getElementById('bip').value.trim();
+      if (!confirm(`حظر العنوان ${ipv}؟\nتنبيه: إذا كان عنوان شبكة مدرسة، سيُمنع كل من عليها.`)) return;
+      try { await api('/admin/bans/add', { method: 'POST', body: JSON.stringify({ ip: ipv, reason: document.getElementById('brs').value }) }); renderBans(v); }
+      catch (err) { document.getElementById('be').textContent = err.message; }
+    };
+    v.querySelectorAll('[data-unban]').forEach((b) => b.onclick = async () => {
+      if (!confirm('إلغاء هذا الحظر؟')) return;
+      try { await api('/admin/bans/remove', { method: 'POST', body: JSON.stringify({ value: b.dataset.unban }) }); renderBans(v); } catch (err) { alert(err.message); }
+    });
+  }
+
   function render() {
     const v = document.getElementById('view');
     if (TAB === 'access') { if (isOwner()) renderAccess(v); return; }
+    if (TAB === 'bans') { if (isOwner()) renderBans(v); return; }
     if (TAB === 'people') {
       v.innerHTML = `<div class="filters">
           <input id="q" placeholder="🔎 ابحث بالاسم">
@@ -373,12 +415,13 @@ td.num { font-variant-numeric: tabular-nums; }
           <select id="fg"><option value="">كل الصفوف</option><option value="m1">أول متوسط</option><option value="m2">ثاني متوسط</option><option value="m3">ثالث متوسط</option></select>
           <button class="btn sec" id="ex">⬇️ تصدير Excel (CSV)</button><span class="count" id="ct"></span></div>
         <div class="tbl-wrap"><table><thead><tr><th>الاسم</th><th>الفئة</th><th>آخر دخول</th><th>الزيارات</th><th>التدريب (صحيح/الكل)</th><th>الاختبارات</th><th>أفضل نتيجة</th><th>أول دخول</th></tr></thead><tbody id="tb"></tbody></table></div>`;
+      const BANNED_IDS = bannedIds();
       const draw = () => {
         const q = document.getElementById('q').value.trim(), r = document.getElementById('fr').value, g = document.getElementById('fg').value;
         const list = USERS.filter((u) => (!q || u.name.includes(q)) && (!r || u.role === r) && (!g || u.grade === g));
         document.getElementById('ct').textContent = `${list.length} شخص`;
         document.getElementById('tb').innerHTML = list.length ? list.map((u) => `<tr class="click" data-id="${esc(u.id)}">
-            <td><strong>${esc(u.name)}</strong>${VIEWERS.has(u.id) ? ' <span class="pill t" title="يدخل لوحة المشرف">🔓</span>' : ''}</td><td>${who(u)}</td><td title="${esc(when(u.last_seen))}">${ago(u.last_seen)}</td>
+            <td><strong>${esc(u.name)}</strong>${VIEWERS.has(u.id) ? ' <span class="pill t" title="يدخل لوحة المشرف">🔓</span>' : ''}${BANNED_IDS.has(u.id) ? ' <span class="pill" style="color:var(--bad)" title="محظور">🚫 محظور</span>' : ''}</td><td>${who(u)}</td><td title="${esc(when(u.last_seen))}">${ago(u.last_seen)}</td>
             <td class="num">${u.visits || 0}</td><td class="num">${u.practice_ok || 0} / ${u.practice || 0}</td><td class="num">${u.exams || 0}</td>
             <td>${u.best_exam_pct == null ? '—' : `<span class="pct ${pctCls(u.best_exam_pct)}">${u.best_exam_pct}%</span>`}</td><td class="muted">${esc(when(u.first_seen))}</td></tr>`).join('')
           : '<tr><td colspan="8" class="empty">لا يوجد أحد بعد. عندما يدخل الطلاب الموقع ويكتبون أسماءهم سيظهرون هنا.</td></tr>';
@@ -525,9 +568,13 @@ td.num { font-variant-numeric: tabular-nums; }
     const u = USERS.find((x) => x.id === id) || {};
     d.hidden = false;
     const granted = VIEWERS.has(id);
-    d.innerHTML = `<div class="hd"><div><h2>${esc(u.name || '')}</h2><div>${who(u)} <span class="muted">آخر دخول ${ago(u.last_seen)}</span>${granted ? ' <span class="pill t">🔓 يدخل اللوحة</span>' : ''}</div></div>
+    const isBanned = bannedIds().has(id);
+    d.innerHTML = `<div class="hd"><div><h2>${esc(u.name || '')}</h2><div>${who(u)} <span class="muted">آخر دخول ${ago(u.last_seen)}</span>${granted ? ' <span class="pill t">🔓 يدخل اللوحة</span>' : ''}${isBanned ? ' <span class="pill" style="color:var(--bad)">🚫 محظور</span>' : ''}</div>
+        ${isOwner() ? `<div class="muted" style="font-size:.88rem">🌐 آخر عنوان IP: <code dir="ltr">${esc(u.last_ip || 'غير محفوظ بعد')}</code></div>` : ''}</div>
       <span style="margin-inline-start:auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-        ${isOwner() ? `<button class="btn sec" id="grant">${granted ? '🔒 إلغاء دخوله للوحة' : '🔓 السماح له بدخول اللوحة'}</button><button class="btn danger" id="del">حذف بياناته</button>` : ''}
+        ${isOwner() ? `<button class="btn sec" id="grant">${granted ? '🔒 إلغاء دخوله للوحة' : '🔓 السماح له بدخول اللوحة'}</button>
+          ${isBanned ? '<button class="btn sec" id="unban">✅ إلغاء الحظر</button>' : '<button class="btn danger" id="ban">🚫 حظر</button><button class="btn danger" id="bandel">🚫 حظر وحذف</button>'}
+          <button class="btn danger" id="del">🗑️ حذف بياناته</button>` : ''}
         <button class="btn sec" id="cl">✕</button></span></div>
       <div class="bd"><p class="muted">جارٍ التحميل…</p></div>`;
     document.getElementById('cl').onclick = () => { d.hidden = true; };
@@ -536,6 +583,16 @@ td.num { font-variant-numeric: tabular-nums; }
         const msg = granted ? `إلغاء دخول «${u.name}» للوحة المشرف؟ سيتوقف دخوله فورًا.` : `السماح لـ«${u.name}» بدخول لوحة المشرف (مشاهدة فقط) بدون كلمة مرور؟\n\nسيظهر له زر «📊 لوحة المشرف» في أعلى الموقع على جهازه الذي سجّل منه.`;
         if (!confirm(msg)) return;
         try { await api(granted ? '/admin/viewers/remove' : '/admin/viewers/add', { method: 'POST', body: JSON.stringify({ user_id: id }) }); await loadViewers(); person(id); }
+        catch (e) { alert(e.message); }
+      };
+      const banBtn = (bid, del) => { const el = document.getElementById(bid); if (el) el.onclick = async () => {
+        try { if (await banUser(u, del)) { await loadBans(); if (del) { d.hidden = true; load(); } else { person(id); render(); } } } catch (e) { alert(e.message); }
+      }; };
+      banBtn('ban', false); banBtn('bandel', true);
+      const ub = document.getElementById('unban');
+      if (ub) ub.onclick = async () => {
+        if (!confirm(`إلغاء حظر «${u.name}» (جهازه وعنوانه)؟`)) return;
+        try { for (const b of BANS.filter((x) => x.user_id === id)) await api('/admin/bans/remove', { method: 'POST', body: JSON.stringify({ value: b.value }) }); await loadBans(); person(id); render(); }
         catch (e) { alert(e.message); }
       };
       document.getElementById('del').onclick = async () => {
